@@ -201,6 +201,10 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
   if (video_bitrate_limit_bps_ > 0)
     controller_->SetMaxTotalAllocatedBitrate(
         DataRate::BitsPerSec(video_bitrate_limit_bps_));
+  if (video_target_bitrate_bps_ > 0)
+    controller_->SetVideoTargetBitrate(
+        DataRate::BitsPerSec(video_target_bitrate_bps_),
+        webrtc_clock_->CurrentTime());
   const int relay_path_state =
       relay_path_state_.load(std::memory_order_acquire);
   const int host_direct_path_state =
@@ -3229,6 +3233,36 @@ int IceTransportController::UpdateVideoBitrateLimit(int max_bitrate_bps) {
   }) ? 0 : -1;
 }
 
+int IceTransportController::UpdateVideoTargetBitrate(int target_bitrate_bps) {
+  if (!is_running_.load() || !task_queue_cc_ ||
+      (target_bitrate_bps != 0 &&
+       (target_bitrate_bps < kMinConfigurableVideoBitrateBps ||
+        target_bitrate_bps > kMaxConfigurableVideoBitrateBps)))
+    return -1;
+  const int prev_requested = requested_video_target_bitrate_bps_.exchange(
+      target_bitrate_bps, std::memory_order_acq_rel);
+  std::weak_ptr<IceTransportController> weak = shared_from_this();
+  if (!task_queue_cc_->PostTask([weak, target_bitrate_bps] {
+        auto self = weak.lock();
+        if (!self || !self->is_running_.load()) return;
+        if (self->video_target_bitrate_bps_ == target_bitrate_bps) return;
+        self->video_target_bitrate_bps_ = target_bitrate_bps;
+        if (self->controller_) {
+          auto update = self->controller_->SetVideoTargetBitrate(
+              DataRate::BitsPerSec(target_bitrate_bps),
+              self->webrtc_clock_->CurrentTime());
+          self->PostUpdates(std::move(update));
+        }
+        self->UpdateFecProtection();
+        self->UpdateVideoBitrateAllocation();
+      })) {
+    requested_video_target_bitrate_bps_.store(prev_requested,
+                                              std::memory_order_release);
+    return -1;
+  }
+  return 0;
+}
+
 int IceTransportController::SetVideoSendPaused(bool paused) {
   std::unique_lock lock(stream_senders_mutex_);
   if (!is_running_.load() || !task_queue_pacer_ || !paced_sender_) return -1;
@@ -3383,8 +3417,12 @@ int IceTransportController::UpdateVideoSettings(
         adapter.GetResolution(config.init_bitrate, width, height, &config.init_width,
                               &config.init_height);
       }
-      config.init_bitrate = config.average_bitrate = std::min(
-          config.init_bitrate, adapter.MaxMediaBitrate(config.init_width, config.init_height));
+      if (self->requested_video_target_bitrate_bps_.load(
+              std::memory_order_acquire) == 0) {
+        config.init_bitrate = config.average_bitrate = std::min(
+            config.init_bitrate,
+            adapter.MaxMediaBitrate(config.init_width, config.init_height));
+      }
       encoders.push_back({name, context, context->codec, config});
     }
     lock.unlock();
@@ -3587,9 +3625,13 @@ std::shared_ptr<MediaCodec> IceTransportController::CreateVideoCodec(
         config.init_bitrate = *context->desired_target_bitrate;
         config.average_bitrate = config.init_bitrate;
       }
-      const int ceiling = resolution_adapter_->MaxMediaBitrate(encode_width, encode_height);
-      config.init_bitrate = std::min(config.init_bitrate, ceiling);
-      config.average_bitrate = std::min(config.average_bitrate, ceiling);
+      if (requested_video_target_bitrate_bps_.load(
+              std::memory_order_acquire) == 0) {
+        const int ceiling =
+            resolution_adapter_->MaxMediaBitrate(encode_width, encode_height);
+        config.init_bitrate = std::min(config.init_bitrate, ceiling);
+        config.average_bitrate = std::min(config.average_bitrate, ceiling);
+      }
     }
     if (encode_width > 0 && encode_height > 0) {
       config.init_width = encode_width;
@@ -4434,8 +4476,16 @@ void IceTransportController::UpdateFecProtection() {
     const int64_t other =
         int64_t(audio) * 64000 + (data ? target_bitrate_ / 10 : 0);
     // Bound padding probes by the active displays, with room for repair and
-    // RTP overhead. Preserve the negotiated aggregate DeskHub limit.
-    if (videos && media_config_.video_content_type == MiniRtcVideoContentType::ScreenContent) {
+    // RTP overhead. Preserve the negotiated aggregate DeskHub limit. When an
+    // explicit manual target bitrate is configured, bound probing by that
+    // target instead of the per-display Auto demand.
+    if (video_target_bitrate_bps_ > 0) {
+      probe_limit = probe_limit > 0
+                        ? std::min(probe_limit, video_target_bitrate_bps_)
+                        : video_target_bitrate_bps_;
+    } else if (videos &&
+               media_config_.video_content_type ==
+                   MiniRtcVideoContentType::ScreenContent) {
       const int demand = static_cast<int>(std::min<int64_t>(kMaxScreenNetworkBitrateBps,
           total_media_demand * 5 / 4 + other));
       probe_limit = probe_limit > 0 ? std::min(probe_limit, demand) : demand;
@@ -4443,6 +4493,8 @@ void IceTransportController::UpdateFecProtection() {
     int64_t video_budget = std::max<int64_t>(0, target_bitrate_ - other);
     const int limit = video_bitrate_limit_bps_;
     if (limit > 0) video_budget = std::min<int64_t>(video_budget, limit);
+    if (video_target_bitrate_bps_ > 0)
+      video_budget = std::min<int64_t>(video_budget, video_target_bitrate_bps_);
     const int64_t share = video_budget / std::max(1, videos);
     for (const auto &item : stream_senders_) {
       const auto &c = item.second;
@@ -4467,8 +4519,12 @@ void IceTransportController::UpdateFecProtection() {
         config = AllocateFecBudget(config, share,
                                    network.feedback.payload_fraction,
                                    protection_fraction);
-        config.media_bitrate_bps = std::min<int64_t>(config.media_bitrate_bps,
-            resolution_adapter_->MaxMediaBitrate(c->source_width, c->source_height));
+        if (video_target_bitrate_bps_ == 0) {
+          config.media_bitrate_bps = std::min<int64_t>(
+              config.media_bitrate_bps,
+              resolution_adapter_->MaxMediaBitrate(c->source_width,
+                                                   c->source_height));
+        }
         media_total += config.media_bitrate_bps;
         fec_total += config.fec_bitrate_bps;
         rtx_reserved += config.rtx_bitrate_bps;
@@ -4580,8 +4636,10 @@ void IceTransportController::UpdateFecProtection() {
     fec_update_queued_ = true;
   }
   if (probe_limit != applied_probe_limit_bps_) {
-    controller_->SetMaxTotalAllocatedBitrate(DataRate::BitsPerSec(probe_limit));
-    paced_sender_->SetProbeBitrateLimit(probe_limit);
+    if (controller_)
+      controller_->SetMaxTotalAllocatedBitrate(DataRate::BitsPerSec(probe_limit));
+    if (paced_sender_)
+      paced_sender_->SetProbeBitrateLimit(probe_limit);
     applied_probe_limit_bps_ = probe_limit;
   }
   if (log) {
@@ -4662,8 +4720,10 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
       const int ceiling = resolution_adapter_->MaxMediaBitrate(
           context->target_width.value_or(context->source_width),
           context->target_height.value_or(context->source_height));
+      const int effective_media_bps =
+          video_target_bitrate_bps_ > 0 ? media_bps : std::min(media_bps, ceiling);
       const int per_video_bitrate = context->video_rate_control.SetRates(
-          std::min(media_bps, ceiling),
+          effective_media_bps,
           media_config_.min_bitrate, cwnd_reduce_ratio_, now_ms);
       context->desired_target_bitrate = per_video_bitrate;
       // Admission pauses at zero; avoid passing unsupported zero to codecs.

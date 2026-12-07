@@ -127,6 +127,7 @@ class IceTransportController
                        const std::string& channel_name);
 
   int UpdateVideoBitrateLimit(int max_bitrate_bps);
+  int UpdateVideoTargetBitrate(int target_bitrate_bps);
   int SetVideoSendPaused(bool paused);
   int SetAudioSendPaused(bool paused);
   int UpdateVideoResolution(int width, int height);
@@ -690,6 +691,8 @@ class IceTransportController
  private:
   int applied_probe_limit_bps_ = -1;  // Congestion queue.
   int video_bitrate_limit_bps_ = 0;  // Accessed only on the congestion queue.
+  int video_target_bitrate_bps_ = 0;  // Accessed only on the congestion queue.
+  std::atomic<int> requested_video_target_bitrate_bps_{0};
   int64_t target_bitrate_ = 0;
   int64_t available_transport_bitrate_ = 0;
 };
