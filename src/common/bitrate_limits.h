@@ -9,7 +9,10 @@
 namespace minirtc {
 
 inline constexpr int kDefaultMaxNetworkBitrateBps = 20'000'000;
-inline constexpr int kDefaultMaxEncoderBitrateBps = 30'000'000;
+inline constexpr int kMinConfigurableVideoBitrateBps = 300'000;
+inline constexpr int kMaxConfigurableVideoBitrateBps = 100'000'000;
+inline constexpr int kDefaultMaxEncoderBitrateBps =
+    kMaxConfigurableVideoBitrateBps;
 // The fastest desktop tier can use ~100 Mbps of payload. Allow transport
 // overhead and the encoder's existing 50% peak headroom independently.
 inline constexpr int kMaxScreenNetworkBitrateBps = 125'000'000;
